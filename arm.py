@@ -10,6 +10,7 @@ By hand (on Mac/Linux type python3 instead of py):
     py arm.py flash      put the control firmware on the arm's board (once)
     py arm.py check      connect and report what it sees, nothing moves
     py arm.py demo       small test moves
+    py arm.py mouse      drive it with the mouse
     py arm.py jog        drive it from the keyboard
 
 In your own script:
@@ -731,6 +732,20 @@ class Arm:
     def is_moving(self):
         return self._q()[1]
 
+    def status(self):
+        """(servos on?, moving?, pose) from one question to the board."""
+        attached, moving, pose = self._q()
+        self._attached = attached
+        return attached, moving, pose
+
+    def set_speed(self, speed=None, max_speed=None):
+        """Change the default speed and/or the speed cap, both in degrees/second."""
+        if speed is not None:
+            self.speed = float(speed)
+        if max_speed is not None:
+            self.max_speed = float(max_speed)
+        self._cmd("SPD %g %g" % (self.max_speed, min(self.speed, self.max_speed)))
+
     def knobs(self):
         """The five knobs on the board, raw 0-1023 each."""
         return [int(x) for x in self._cmd("POT")]
@@ -766,7 +781,8 @@ class Arm:
         if len(angles) != NJ:
             raise ValueError("need %d angles (%s)" % (NJ, ", ".join(JOINTS)))
         asked = [None if a is None else _angle(a) for a in angles]
-        self.power_on()
+        if not self._attached:
+            self.power_on()
         ms = None
         if seconds is not None:
             if not (0 <= float(seconds) <= 600):
@@ -1544,16 +1560,497 @@ def cmd_knobs(arm, args):
     _save_waypoints(arm, waypoints, args.out)
 
 
+# ----------------------------------------------------------------------------- mouse control
+
+MOUSE_FILE = os.path.join(HERE, "mouse_settings.json")
+
+
+class MouseDrive:
+    """
+    What the mouse window does to the arm. Drags nudge a target pose and tick() keeps sending
+    the arm after it. There is no window code in here, so a test can drive it.
+    """
+
+    PADS = ((0, 1), (3, 2))      # pad 0: base left-right, shoulder up-down. pad 1: wrist, elbow
+    WHEEL_STEP = 3.0             # gripper degrees per notch of the wheel
+
+    def __init__(self, arm, waypoint_file=None, settings_file=None):
+        self.arm = arm
+        self.waypoint_file = waypoint_file or WAYPOINT_FILE
+        self.settings_file = settings_file or MOUSE_FILE
+        saved = _load_json(self.settings_file)
+        saved = saved if isinstance(saved, dict) else {}
+        flip = saved.get("flip")
+        ok = isinstance(flip, list) and len(flip) == NJ - 1
+        self.flip = [bool(f) for f in flip] if ok else [False] * (NJ - 1)   # base..wrist
+        try:
+            self.speed = min(max(float(saved.get("speed", 90.0)), 20.0), 240.0)
+        except (TypeError, ValueError):
+            self.speed = 90.0
+        self.waypoints = self._read_waypoints()
+        self.playlist = []           # poses still to visit while playing
+        self.playing = False         # True from Play until the last pose is reached
+        self.error = None            # text of the last arm problem, until recover()
+        self.target = None           # where the mouse wants the arm; None while the servos are off
+        self.sent = None             # the last target the board was given
+        self.actual = [float(a) for a in arm.home_pose]
+        self.moving = False
+        self._eased = False
+        self._speed_sent = None
+        self._before = (arm.speed, arm.max_speed)
+        self.refresh()
+
+    # -- talking to the arm
+    def _try(self, call, *args, **kw):
+        """One call to the arm. An arm problem becomes self.error and None comes back."""
+        if self.error:
+            return None
+        try:
+            return call(*args, **kw)
+        except ArmError as e:
+            self.error = str(e)
+            self.playlist, self.playing = [], False
+            return None
+
+    def refresh(self):
+        """Ask the board where it is."""
+        got = self._try(self.arm.status)
+        if got is None:
+            return
+        powered, self.moving, self.actual = got
+        if not powered:
+            self.target = self.sent = None
+            self.playlist, self.playing = [], False
+        elif self.target is None:                # the servos were already on
+            if self.moving:
+                self.actual = self._try(self.arm.stop) or self.actual
+                self.moving = False
+            self.target = list(self.actual)
+            self.sent = [round(a, 1) for a in self.actual]
+
+    def tick(self):
+        """Call this about 25 times a second."""
+        self.refresh()
+        if self.error or self.target is None:
+            return
+        if self._speed_sent != self.speed:
+            self._try(self.arm.set_speed, speed=min(60.0, self.speed), max_speed=self.speed)
+            if self.error:
+                return
+            self._speed_sent = self.speed
+        if self.playing:
+            if self.moving:
+                return
+            if not self.playlist:
+                self.playing = False             # arrived at the last one
+                return
+            got = self._try(self.arm.move_to, self.playlist.pop(0), wait=False)
+            if got is not None:
+                self.target = list(got)
+                self.sent = [round(a, 1) for a in got]
+                self.moving = True
+            return
+        want = [round(a, 1) for a in self.target]
+        if want != self.sent:
+            eased, self._eased = self._eased, False
+            if eased:
+                got = self._try(self.arm.move_to, want, wait=False)
+            else:                                # chase the mouse at a steady speed
+                got = self._try(self.arm.move_to, want, seconds=0.06, wait=False, smooth=False)
+            if got is not None:
+                self.sent = want
+                self.moving = True
+
+    def recover(self):
+        """After an arm problem: get back in step with the board."""
+        self.error = None
+        try:
+            self.arm.resync()
+        except ArmError as e:
+            self.error = str(e)
+            return
+        self.target = self.sent = None
+        self._speed_sent = None
+        self.refresh()
+
+    def power(self, on):
+        """Servos on (the arm jumps to its start pose) or off (it goes limp)."""
+        if on:
+            pose = self._try(self.arm.power_on)
+            if pose is not None:
+                self.actual = list(pose)
+                self.target = list(pose)
+                self.sent = [round(a, 1) for a in pose]
+        else:
+            self._try(self.arm.relax)
+            self.target = self.sent = None
+            self.playlist, self.playing = [], False
+
+    # -- what the mouse does
+    def _ready(self):
+        if self.target is None or self.error:
+            return False
+        self.playlist, self.playing = [], False  # touching the arm ends a replay
+        return True
+
+    def drag(self, pad, right, down):
+        """The mouse moved while held on a pad; right and down are fractions of the pad's size."""
+        if not self._ready():
+            return
+        jx, jy = self.PADS[pad]
+        for j, part in ((jx, right), (jy, -down)):
+            lo, hi = self.arm.limits[j]
+            if self.flip[j]:
+                part = -part
+            self.target[j] = min(max(self.target[j] + part * (hi - lo), lo), hi)
+
+    def spot(self, pad, pose):
+        """Where `pose` sits on a pad, as (right, down) fractions from 0 to 1, for drawing it."""
+        out = []
+        for j, upward in zip(self.PADS[pad], (False, True)):
+            lo, hi = self.arm.limits[j]
+            f = (pose[j] - lo) / float(hi - lo)
+            if self.flip[j]:
+                f = 1.0 - f
+            out.append(1.0 - f if upward else f)
+        return tuple(out)
+
+    @property
+    def gripped(self):
+        """True when the gripper is nearer closed than open."""
+        if self.target is None:
+            return False
+        g = self.target[NJ - 1]
+        return abs(g - self.arm.profile["grip_closed"]) < abs(g - self.arm.profile["grip_open"])
+
+    def grip(self, close=None):
+        """Close or open the gripper. With nothing given: whichever it is not doing now."""
+        if not self._ready():
+            return
+        if close is None:
+            close = not self.gripped
+        self.target[NJ - 1] = float(self.arm.profile["grip_closed" if close else "grip_open"])
+
+    def wheel(self, notches):
+        """The wheel opens (+) or closes (-) the gripper a little at a time."""
+        if not self._ready():
+            return
+        lo, hi = self.arm.limits[NJ - 1]
+        self.target[NJ - 1] = min(max(self.target[NJ - 1] + notches * self.WHEEL_STEP, lo), hi)
+
+    def home(self):
+        """The four arm joints go to 90. The gripper keeps hold of whatever it has."""
+        if not self._ready():
+            return
+        self.target = [float(a) for a in self.arm.home_pose[:NJ - 1]] + [self.target[NJ - 1]]
+        self._eased = True
+
+    def remember(self):
+        if self.target is None:
+            return
+        self.waypoints.append([round(a, 1) for a in self.target])
+        self._write_waypoints()
+
+    def forget(self):
+        self.waypoints = []
+        self._write_waypoints()
+
+    def play(self):
+        if self._ready() and self.waypoints:
+            self.playlist = [list(p) for p in self.waypoints]
+            self.playing = True
+
+    # -- files
+    def _read_waypoints(self):
+        data = _load_json(self.waypoint_file)
+        points = data.get("waypoints") if isinstance(data, dict) else data
+        good = []
+        for p in points if isinstance(points, list) else []:
+            if isinstance(p, dict):
+                p = p.get("pose")
+            try:
+                pose = [float(a) for a in p]
+            except (TypeError, ValueError):
+                continue
+            if len(pose) == NJ:
+                good.append(pose)
+        return good
+
+    def _write_waypoints(self):
+        _save_json(self.waypoint_file, {"board": self.arm.board, "joints": list(JOINTS),
+                                        "waypoints": self.waypoints})
+
+    def save(self):
+        _save_json(self.settings_file, {"flip": self.flip, "speed": self.speed})
+
+    def close(self):
+        """Keep the settings and put the arm's speeds back the way they were."""
+        self.save()
+        if self._speed_sent is not None:
+            self._try(self.arm.set_speed, speed=self._before[0], max_speed=self._before[1])
+
+
+class MouseWindow:
+    """The window: two pads to drag on, a grip button and a row of buttons."""
+
+    PAD = 250                    # pixels, each pad is square
+    TICK_MS = 40
+
+    def __init__(self, arm, visible=True):
+        try:
+            import tkinter as tk
+        except ImportError:
+            raise ArmError("The mouse window needs tkinter, which this Python does not have.\n"
+                           "Install Python from python.org with the default options, or use the\n"
+                           "keyboard instead:  py arm.py jog")
+        try:
+            self.root = root = tk.Tk()
+        except tk.TclError as e:
+            raise ArmError("Could not open a window: %s" % e)
+        if not visible:
+            root.withdraw()
+        self.drive = drive = MouseDrive(arm)
+        self.closed = False
+        self.interrupted = False
+        self._last = None
+        self._timer = None
+        P = self.PAD
+        root.title("Adeept arm - mouse control")
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.status = tk.Label(root, height=3, anchor="nw", justify="left", padx=10, pady=6,
+                               wraplength=2 * P + 150)
+        self.status.pack(fill="x")
+        self._ink = self.status.cget("fg")       # the normal text colour, whatever the theme
+
+        row = tk.Frame(root, padx=10)
+        row.pack()
+        self.pads, self.readouts = [], []
+        for i, (across, updown) in enumerate((("BASE", "SHOULDER"), ("WRIST", "ELBOW"))):
+            box = tk.Frame(row)
+            box.pack(side="left", padx=(0, 12))
+            tk.Label(box, text="left-right: %s     up-down: %s" % (across, updown)).pack()
+            c = tk.Canvas(box, width=P, height=P, bg="#eef1f5", highlightthickness=1,
+                          highlightbackground="#8a93a0", cursor="fleur")
+            c.pack()
+            c.create_line(P // 2, 0, P // 2, P, fill="#d3d9e2")
+            c.create_line(0, P // 2, P, P // 2, fill="#d3d9e2")
+            ring = c.create_oval(0, 0, 0, 0, outline="#8a93a0", width=2)
+            dot = c.create_oval(0, 0, 0, 0, fill="#1f6feb", outline="")
+            note = c.create_text(P // 2, P // 2, text="", fill="#5b6472", justify="center")
+            c.bind("<ButtonPress-1>", lambda e, i=i: self.press(i, e))
+            c.bind("<B1-Motion>", lambda e, i=i: self.motion(i, e))
+            c.bind("<ButtonRelease-1>", self.release)
+            read = tk.Label(box, text="")
+            read.pack()
+            self.pads.append((c, ring, dot, note))
+            self.readouts.append(read)
+
+        side = tk.Frame(row)
+        side.pack(side="left", fill="y")
+        tk.Label(side, text="GRIPPER").pack()
+        self.grip_button = tk.Button(side, text="", width=14, height=6, command=self.click_grip)
+        self.grip_button.pack()
+        self.grip_read = tk.Label(side, text="")
+        self.grip_read.pack()
+        tk.Label(side, justify="center",
+                 text="right-click anywhere:\ngrip / let go\n\nwheel: a little\nat a time").pack(pady=(10, 0))
+
+        bar = tk.Frame(root, padx=10, pady=8)
+        bar.pack(fill="x")
+        self.power_button = tk.Button(bar, text="", width=18, command=self.click_power)
+        self.power_button.pack(side="left")
+        tk.Button(bar, text="Home", command=self.click(drive.home)).pack(side="left", padx=(8, 0))
+        tk.Button(bar, text="Remember pose", command=self.click(drive.remember)).pack(side="left", padx=(8, 0))
+        self.play_button = tk.Button(bar, text="Play", width=8, command=self.click(drive.play))
+        self.play_button.pack(side="left", padx=(8, 0))
+        tk.Button(bar, text="Forget poses", command=self.click(drive.forget)).pack(side="left", padx=(8, 0))
+        tk.Label(bar, text="Speed").pack(side="left", padx=(14, 2))
+        self.speed = tk.Scale(bar, from_=20, to=240, orient="horizontal", length=130,
+                              showvalue=False)
+        self.speed.set(drive.speed)
+        self.speed.pack(side="left")
+
+        flips = tk.Frame(root, padx=10)
+        flips.pack(fill="x")
+        tk.Label(flips, text="A joint goes the wrong way? Flip it:").pack(side="left")
+        self.flip_vars = []
+        for j in range(NJ - 1):
+            var = tk.BooleanVar(root, value=drive.flip[j])
+            tk.Checkbutton(flips, text=JOINTS[j], variable=var, command=self.click_flip).pack(side="left")
+            self.flip_vars.append(var)
+
+        tk.Label(root, anchor="w", padx=10, pady=8,
+                 text="Hold the left mouse button on a pad and move the mouse. "
+                      "Hold Shift as well for small moves.").pack(fill="x")
+
+        for seq in ("<ButtonPress-2>", "<ButtonPress-3>"):       # right button (2 on a Mac)
+            root.bind_all(seq, self.right_click)
+        root.bind_all("<MouseWheel>", self.on_wheel)
+        if sys.platform.startswith("linux"):
+            root.bind_all("<Button-4>", lambda e: self.turn_wheel(1.0))
+            root.bind_all("<Button-5>", lambda e: self.turn_wheel(-1.0))
+        self.draw()
+
+    # -- mouse on a pad
+    def press(self, pad, e):
+        self._last = (e.x, e.y)
+
+    def motion(self, pad, e):
+        if self._last is None:
+            self._last = (e.x, e.y)
+            return
+        dx, dy = e.x - self._last[0], e.y - self._last[1]
+        self._last = (e.x, e.y)
+        fine = 0.25 if (getattr(e, "state", 0) or 0) & 0x0001 else 1.0      # Shift held
+        self.drive.drag(pad, fine * dx / float(self.PAD), fine * dy / float(self.PAD))
+        self.draw()
+
+    def release(self, e=None):
+        self._last = None
+
+    # -- buttons, wheel
+    def click(self, action):
+        def run():
+            action()
+            self.draw()
+        return run
+
+    def click_grip(self):
+        self.drive.grip()
+        self.draw()
+
+    def right_click(self, e=None):
+        self.click_grip()
+
+    def on_wheel(self, e):
+        d = getattr(e, "delta", 0) or 0
+        if d:
+            self.turn_wheel(d / 120.0 if abs(d) >= 120 else (1.0 if d > 0 else -1.0))
+
+    def turn_wheel(self, notches):
+        self.drive.wheel(max(-3.0, min(3.0, notches)))
+        self.draw()
+
+    def click_power(self):
+        d = self.drive
+        if d.error:
+            self.status.configure(text="Trying again ...", fg=self._ink)
+            self.root.update_idletasks()
+            d.recover()
+        else:
+            d.power(d.target is None)
+        self.draw()
+
+    def click_flip(self):
+        self.drive.flip = [bool(v.get()) for v in self.flip_vars]
+        self.drive.save()
+        self.draw()
+
+    # -- drawing
+    def draw(self):
+        d, P = self.drive, self.PAD
+        on = d.target is not None and not d.error
+        shown = d.target if on else d.actual
+        for i, (c, ring, dot, note) in enumerate(self.pads):
+            if on:
+                for item, pose, r in ((ring, d.actual, 13), (dot, d.target, 8)):
+                    right, down = d.spot(i, pose)
+                    c.coords(item, right * P - r, down * P - r, right * P + r, down * P + r)
+            for item in (ring, dot):
+                c.itemconfigure(item, state="normal" if on else "hidden")
+            c.itemconfigure(note, text="" if on else "servos are off")
+            jx, jy = d.PADS[i]
+            self.readouts[i].configure(text="%s %.1f      %s %.1f"
+                                       % (JOINTS[jx], shown[jx], JOINTS[jy], shown[jy]))
+        self.grip_button.configure(
+            text="CLOSED\n\nclick to let go" if d.gripped else "OPEN\n\nclick to grip")
+        self.grip_read.configure(text="gripper %.1f" % shown[NJ - 1])
+        self.play_button.configure(text="Play %d" % len(d.waypoints) if d.waypoints else "Play")
+        if d.error:
+            self.power_button.configure(text="Try again")
+            self.status.configure(text=d.error, fg="#b42318")
+        elif d.target is None:
+            self.power_button.configure(text="Switch servos ON")
+            self.status.configure(fg=self._ink, text="The servos are off. Switching them on makes the "
+                                  "arm snap to its start pose: keep hands and cables clear.")
+        else:
+            self.power_button.configure(text="Switch servos OFF")
+            if d.playing:
+                text = "Playing the remembered poses. Touch a pad to take over."
+            else:
+                text = "Connected: %s on %s." % (d.arm.profile["label"], d.arm.port)
+            self.status.configure(text=text, fg=self._ink)
+
+    # -- running
+    def step(self):
+        """One round: talk to the arm, redraw."""
+        try:
+            self.drive.speed = float(self.speed.get())
+            self.drive.tick()
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:                   # a bug must not freeze the window silently
+            self.drive.error = "Unexpected problem: %r" % (e,)
+        self.draw()
+
+    def _loop(self):
+        self._timer = None
+        if self.closed:
+            return
+        try:
+            self.step()
+        except KeyboardInterrupt:                # Ctrl+C in the console window
+            self.interrupted = True
+            self.close()
+            return
+        if not self.closed:
+            self._timer = self.root.after(self.TICK_MS, self._loop)
+
+    def run(self):
+        self._timer = self.root.after(self.TICK_MS, self._loop)
+        try:
+            self.root.mainloop()
+        except KeyboardInterrupt:
+            self.interrupted = True
+        self.close()
+        if self.interrupted:
+            raise KeyboardInterrupt
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self._timer is not None:          # or Tk complains about it after the window is gone
+                self.root.after_cancel(self._timer)
+        except Exception:
+            pass
+        self.drive.close()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+
+def cmd_mouse(arm, args):
+    window = MouseWindow(arm)
+    print("The mouse window is open. Close it when you are done.")
+    window.run()
+
+
 # ----------------------------------------------------------------------------- guided start
 
 START_MENU = (
     ("1", "Test it: each joint moves a little, one at a time"),
-    ("2", "Drive it from the keyboard"),
-    ("3", "Demo moves"),
-    ("4", "Drive it with the five knobs on the board"),
-    ("5", "Home (every servo to 90)"),
-    ("6", "Replay the poses remembered in 2 or 4"),
-    ("7", "Servos off (the arm goes limp)"),
+    ("2", "Drive it with the mouse (opens a window)"),
+    ("3", "Drive it from the keyboard"),
+    ("4", "Demo moves"),
+    ("5", "Drive it with the five knobs on the board"),
+    ("6", "Home (every servo to 90)"),
+    ("7", "Replay the remembered poses"),
+    ("8", "Servos off (the arm goes limp)"),
     ("x", "Quit"),
 )
 NO_WORDS = ("x", "q", "n", "no", "quit", "exit")
@@ -1613,10 +2110,12 @@ def _start_status(arm):
 
 def _start_action(arm, choice):
     ns = argparse.Namespace
-    if choice == "7":
+    if choice == "8":
         return cmd_relax(arm, ns())
-    if choice == "6" and not os.path.exists(WAYPOINT_FILE):
-        print("Nothing remembered yet. In 2 or 4, press space at each pose you want to keep.")
+    if choice == "2":                            # the window has its own servo switch
+        return cmd_mouse(arm, ns())
+    if choice == "7" and not os.path.exists(WAYPOINT_FILE):
+        print("Nothing remembered yet. Use Remember pose in the mouse window, or space in 3 or 5.")
         return None
     if not arm.powered:
         print("The servos switch on now and the arm snaps to its start pose.")
@@ -1625,13 +2124,13 @@ def _start_action(arm, choice):
             return None
     if choice == "1":
         return cmd_wiggle(arm, ns(size=12.0))
-    if choice == "2":
-        return cmd_jog(arm, ns(step=4.0, jog_speed=80.0, out=WAYPOINT_FILE))
     if choice == "3":
-        return cmd_demo(arm, ns())
+        return cmd_jog(arm, ns(step=4.0, jog_speed=80.0, out=WAYPOINT_FILE))
     if choice == "4":
-        return cmd_knobs(arm, ns(out=WAYPOINT_FILE))
+        return cmd_demo(arm, ns())
     if choice == "5":
+        return cmd_knobs(arm, ns(out=WAYPOINT_FILE))
+    if choice == "6":
         return cmd_home(arm, ns(seconds=None))
     return cmd_play(arm, ns(file=WAYPOINT_FILE, seconds=None, pause=0.3, loops=1))
 
@@ -1664,9 +2163,9 @@ def cmd_start(args):
             choice = _prompt("Type a number, then Enter: ")
             if choice in NO_WORDS:
                 if arm.powered:
-                    print("The arm keeps holding its pose. (7 switches the servos off.)")
+                    print("The arm keeps holding its pose. (8 switches the servos off.)")
                 return
-            if choice not in ("1", "2", "3", "4", "5", "6", "7"):
+            if choice not in ("1", "2", "3", "4", "5", "6", "7", "8"):
                 continue
             print()
             try:
@@ -1698,8 +2197,9 @@ examples:
   py arm.py move shoulder=+10 -t 2     10 degrees further, taking 2 seconds
   py arm.py move 90 90 90 90 35        all five at once (- leaves a joint alone)
   py arm.py grip close
+  py arm.py mouse                      mouse control in a window: drag to move, click to grip
   py arm.py jog                        keyboard control, space remembers poses
-  py arm.py play                       replays the poses remembered in jog
+  py arm.py play                       replays the remembered poses
   py arm.py relax                      servos off
   py arm.py --sim demo                 no arm needed
 """
@@ -1751,6 +2251,7 @@ def build_parser():
     p = add("wiggle", cmd_wiggle, "move each joint a little, one at a time, to check the wiring")
     p.add_argument("--size", type=float, default=12.0, help="degrees each way (default 12)")
     add("demo", cmd_demo, "a short set of test moves around home")
+    add("mouse", cmd_mouse, "drive the arm with the mouse, in a window")
     p = add("jog", cmd_jog, "drive the arm from the keyboard")
     p.add_argument("--step", type=float, default=4.0, help="degrees per key press (default 4)")
     p.add_argument("--jog-speed", type=float, default=80.0, help="degrees/second while a key is held")

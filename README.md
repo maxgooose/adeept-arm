@@ -1,7 +1,7 @@
 # Adeept robotic arm (ADA031) from Python
 
-Move the Adeept 5-DOF arm from a PC over USB: a launcher with a menu, keyboard control,
-and a small Python library for your own scripts.
+Move the Adeept 5-DOF arm from a PC over USB: a launcher with a menu, mouse control,
+keyboard control, and a small Python library for your own scripts.
 
 ## Quick start (Windows)
 
@@ -20,6 +20,23 @@ If Windows shows a blue "Windows protected your PC" box, choose More info > Run 
 The first move switches the servos on and the arm **snaps to its start pose** (the first
 time that is every servo at 90, the pose it was built in). Keep hands and cables clear.
 
+## Mouse control
+
+Choose **2** in the START menu (or run `py arm.py mouse`). A window opens with two pads:
+
+| Do this | The arm does this |
+|---|---|
+| Hold the left button on the left pad and move the mouse | left-right turns the **base**, up-down moves the **shoulder** |
+| The same on the right pad | left-right turns the **wrist**, up-down moves the **elbow** |
+| Click the big GRIPPER button, or right-click anywhere | grips, click again to let go |
+| Turn the wheel | opens or closes the gripper a little at a time |
+| Hold Shift while dragging | small, slow moves |
+
+Let go of the button and the arm stops where it is and holds. The blue dot is where you
+are sending the arm, the grey ring is where it is now. Under the pads: **Home**,
+**Remember pose** and **Play** to replay the remembered poses, a **Speed** slider, and a
+**Flip** box for any joint that moves the opposite way to the mouse.
+
 ## Commands
 
 START.bat runs `py arm.py start`. Everything in its menu is also a command:
@@ -29,6 +46,7 @@ START.bat runs `py arm.py start`. Everything in its menu is also a command:
 | `py arm.py start` | the menu |
 | `py arm.py check` | connects and reports, nothing moves |
 | `py arm.py wiggle` | each joint moves a little, one at a time |
+| `py arm.py mouse` | the mouse window |
 | `py arm.py jog` | keys move joints, space remembers a pose, saved to `waypoints.json` |
 | `py arm.py play` | replay the remembered poses |
 | `py arm.py knobs` | the five knobs on the board drive the arm |
