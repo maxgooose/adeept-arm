@@ -5,3 +5,4 @@ waypoints.json
 mouse_settings.json
 *.tmp
 .DS_Store
+driver/

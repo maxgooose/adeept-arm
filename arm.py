@@ -162,15 +162,248 @@ def find_port(port=None):
     if len(likely) == 1:
         return likely[0].device, likely[0]
     if not likely:
+        problem = driver_problem()
+        if problem is not None:
+            raise NoDriver(problem)
         seen = ", ".join(p.device for p in ports) or "none"
         raise ArmError(
             "Could not find the arm's USB port (serial ports seen: %s).\n"
             "  - Plug the board in with a USB cable that carries data, not a charge-only one.\n"
-            "  - If Windows shows no new COM port in Device Manager, install the CH340/CH343\n"
-            "    driver (it is in the Driver folder of Adeept's download, or at wch.cn).\n"
+            "  - If Windows shows it in Device Manager as USB2.0-Serial with no COM port, the\n"
+            "    driver is missing:  py arm.py driver\n"
             "  - If you know the port, pass it:  py arm.py --port COM5 check" % seen)
     names = ", ".join("%s (%s)" % (p.device, p.description) for p in likely)
     raise ArmError("More than one port could be the arm: %s.\nPick one with --port." % names)
+
+
+# ----------------------------------------------------------------------------- Windows USB driver
+
+# The micro-USB board's CH340 chip needs a driver that a fresh Windows does not have. Windows
+# normally fetches it by itself, but not when it is offline or on a metered connection: then the
+# board sits in Device Manager as "USB2.0-Serial" with no COM port. This part installs the chip
+# maker's driver (signed by Microsoft) so nobody has to do that by hand.
+DRIVER_ZIP_URL = "https://www.wch-ic.com/download/file?id=5"        # CH341SER.ZIP at the chip maker
+DRIVER_ZIP_PAGE = "https://www.wch-ic.com/downloads/CH341SER_ZIP.html"
+DRIVER_EXE_PAGE = "https://www.wch-ic.com/downloads/CH341SER_EXE.html"
+DRIVER_PIDS = ("7523", "7522", "5523")                               # the chips that driver covers
+DRIVER_DIR = os.path.join(HERE, "driver")                            # or unzip CH341SER.ZIP in here
+DRIVER_BY_HAND = ("To do it by hand: get CH341SER.EXE from\n%s\nrun it and click INSTALL."
+                  % DRIVER_EXE_PAGE)
+
+# Runs as administrator, next to the driver's .INF. pnputil lives in the 64-bit System32 only,
+# which a 32-bit program reaches as Sysnative.
+DRIVER_SCRIPT = "\r\n".join((
+    "@echo off",
+    'set "PN=%windir%\\Sysnative\\pnputil.exe"',
+    'if not exist "%PN%" set "PN=%windir%\\System32\\pnputil.exe"',
+    '"%PN%" /add-driver "%~dp0{inf}" /install > "%~dp0install-driver.log" 2>&1',
+    'set "CODE=%errorlevel%"',
+    '"%PN%" /scan-devices >> "%~dp0install-driver.log" 2>&1',
+    '>> "%~dp0install-driver.log" echo EXITCODE=%CODE%',
+    "exit /b %CODE%",
+    ""))
+PNPUTIL_FINE = (0, 259, 3010)          # done / nothing left to do / done, restart wanted
+
+
+def _on_windows():
+    return os.name == "nt"
+
+
+def _powershell(script, timeout=60):
+    """Run a PowerShell script and return what it printed ('' if it could not run)."""
+    import subprocess
+    packed = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", packed],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.decode("utf-8", "replace")
+
+
+def windows_usb_chips():
+    """On Windows: (problem code, device id, name) for each plugged-in WCH USB chip. 0 = working."""
+    if not _on_windows():
+        return []
+    out = _powershell(
+        "$ProgressPreference='SilentlyContinue'; "
+        "Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like 'USB\\VID_1A86*' } | "
+        "ForEach-Object { [string]$_.ConfigManagerErrorCode + '|' + $_.PNPDeviceID + '|' + $_.Name }")
+    chips = []
+    for line in out.splitlines():
+        parts = line.strip().split("|", 2)
+        if len(parts) == 3 and parts[0].strip().isdigit():
+            chips.append((int(parts[0]), parts[1].strip(), parts[2].strip()))
+    return chips
+
+
+def driver_problem():
+    """On Windows: (usb product id, name, problem code) of an arm chip with no working driver."""
+    for code, device, name in windows_usb_chips():
+        up = device.upper()
+        at = up.find("PID_")
+        if code != 0 and at >= 0:
+            return up[at + 4:at + 8], name, code
+    return None
+
+
+class NoDriver(ArmError):
+    """Windows sees the arm's USB chip but has no working driver for it."""
+
+    def __init__(self, problem):
+        self.pid, self.name, self.code = problem
+        self.fixable = self.pid in DRIVER_PIDS
+        shown = self.name or "USB2.0-Serial"
+        if self.fixable:
+            text = ("Windows can see the arm's USB chip (it shows as \"%s\") but has no driver for it,\n"
+                    "so there is no port to talk to.\n"
+                    "  - Fix it with:  py arm.py driver   (START.bat offers it by itself)\n"
+                    "  - %s" % (shown, DRIVER_BY_HAND.replace("\n", " ")))
+        else:
+            text = ("Windows can see the arm's USB chip (it shows as \"%s\") but it is not working\n"
+                    "(Device Manager problem code %d).\n"
+                    "  - Unplug the USB cable, plug it back in, and try again.\n"
+                    "  - If it stays that way, install the chip maker's driver for it from wch-ic.com\n"
+                    "    (CH343SER for the USB-C board)." % (shown, self.code))
+        ArmError.__init__(self, text)
+
+
+def _local_driver_inf():
+    """The CH341SER.INF of a driver someone unzipped into the driver folder, or None."""
+    best = None
+    for folder, _dirs, files in os.walk(DRIVER_DIR):
+        for name in files:
+            if name.upper() == "CH341SER.INF":
+                if "WIN 1X" in folder.upper():
+                    return os.path.join(folder, name)
+                best = best or os.path.join(folder, name)
+    return best
+
+
+def _fetch(url):
+    """The bytes at `url` (at most 16 MB)."""
+    import urllib.request
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "arm.py"})
+        with urllib.request.urlopen(request, timeout=60) as reply:
+            return reply.read(16 * 1024 * 1024)
+    except Exception as first:
+        if not _on_windows():
+            raise
+        # Python cannot always check a site's certificate on Windows; Windows' own curl can.
+        import subprocess
+        import tempfile
+        handle, path = tempfile.mkstemp(suffix=".zip")
+        os.close(handle)
+        try:
+            done = subprocess.run(
+                ["curl.exe", "-s", "-L", "-m", "90", "-A", "arm.py", "-o", path, url],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=120)
+            if done.returncode != 0:
+                raise first
+            with open(path, "rb") as f:
+                return f.read()
+        except (OSError, subprocess.SubprocessError):
+            raise first
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _download_driver(say=print):
+    """Fetch the CH340 driver from the chip maker and unpack it. Returns the path of its .INF."""
+    import io
+    import tempfile
+    import zipfile
+    manual = ("%s\nOr, with no internet on this PC: get CH341SER.ZIP from\n%s\non any computer and "
+              "unzip it into a folder called \"driver\" next to arm.py."
+              % (DRIVER_BY_HAND, DRIVER_ZIP_PAGE))
+    say("Downloading the driver from the chip maker (wch-ic.com, under 1 MB) ...")
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(_fetch(DRIVER_ZIP_URL)))
+        names = archive.namelist()
+    except Exception as e:                       # offline, a proxy in the way, the site changed
+        raise ArmError("Could not download the driver (%s).\n%s" % (e, manual))
+    infs = [n for n in names if n.upper().split("/")[-1] == "CH341SER.INF"]
+    infs.sort(key=lambda n: "WIN 1X" not in n.upper())          # the Windows 10/11 set first
+    if not infs:
+        raise ArmError("The download did not have the driver in it.\n" + manual)
+    folder = infs[0].rsplit("/", 1)[0] + "/" if "/" in infs[0] else ""
+    out = tempfile.mkdtemp(prefix="arm-driver-")
+    for n in names:
+        rest = n[len(folder):] if n.startswith(folder) else ""
+        if rest and "/" not in rest and "\\" not in rest and not rest.startswith("."):
+            with open(os.path.join(out, rest), "wb") as f:
+                f.write(archive.read(n))
+    inf = os.path.join(out, infs[0].split("/")[-1])
+    with open(inf, "rb") as f:
+        covers = b"VID_1A86&PID_7523" in f.read().upper()
+    if not covers or not any(n.upper().endswith(".CAT") for n in os.listdir(out)):
+        raise ArmError("The downloaded driver does not look right.\n" + manual)
+    return inf
+
+
+def install_driver(say=print):
+    """Install the CH340 driver. Windows asks for permission. Returns when the arm's port is there."""
+    import re
+    import shutil
+    inf = _local_driver_inf()
+    downloaded = inf is None
+    if downloaded:
+        inf = _download_driver(say)
+    folder = os.path.dirname(inf)
+    script = os.path.join(folder, "install-driver.cmd")
+    log = os.path.join(folder, "install-driver.log")
+    try:
+        if os.path.exists(log):
+            os.remove(log)
+        with open(script, "w", encoding="ascii", newline="") as f:
+            f.write(DRIVER_SCRIPT.replace("{inf}", os.path.basename(inf)))
+        say("Installing it. Windows asks for permission now: choose Yes.")
+        out = _powershell(
+            "$ProgressPreference='SilentlyContinue'; "
+            "try { $p = Start-Process -FilePath '%s' -Verb RunAs -Wait -PassThru -WindowStyle Hidden "
+            "-ErrorAction Stop; "
+            "'EXIT|' + $p.ExitCode } catch { 'FAILED|' + $_.Exception.Message }"
+            % script.replace("'", "''"), timeout=300)
+        report = ""
+        try:
+            with open(log, "rb") as f:
+                raw = f.read()
+            try:
+                report = raw.decode("oem", "replace")
+            except LookupError:
+                report = raw.decode("latin-1")
+        except OSError:
+            pass
+        found = re.search(r"EXITCODE=(-?\d+)", report)
+        if not found:                            # the script never ran
+            words = [l for l in out.strip().splitlines() if l.startswith("FAILED|")]
+            why = words[-1].split("|", 1)[1].strip() if words else "no answer from Windows"
+            raise ArmError("The driver was not installed: Windows did not run the installer (%s).\n"
+                           "Try again and choose Yes when Windows asks for permission.\n%s"
+                           % (why, DRIVER_BY_HAND))
+        code = int(found.group(1))
+        if code not in PNPUTIL_FINE:
+            said = [l.strip() for l in report.splitlines()
+                    if l.strip() and not l.startswith("EXITCODE=")]
+            raise ArmError("Windows did not take the driver (pnputil code %d).\n%s\n%s"
+                           % (code, "\n".join("  " + l for l in said[-6:]), DRIVER_BY_HAND))
+    finally:
+        if downloaded:
+            shutil.rmtree(folder, ignore_errors=True)
+    say("Waiting for Windows to set the arm's port up ...")
+    deadline = time.monotonic() + 30.0
+    while not any(p.likely_arm for p in list_ports()):
+        if time.monotonic() > deadline:
+            raise ArmError("The driver is in Windows now, but the arm's port has not appeared yet.\n"
+                           "Unplug the arm's USB cable, plug it back in, and try again.")
+        time.sleep(1.0)
 
 
 # ----------------------------------------------------------------------------- links
@@ -1305,7 +1538,6 @@ def cmd_ports(args):
     ports = list_ports()
     if not ports:
         print("No serial ports found.")
-        return
     for p in ports:
         if p.board:
             note = "<- the arm: " + BOARDS[p.board]["label"]
@@ -1314,6 +1546,10 @@ def cmd_ports(args):
         else:
             note = ""
         print("%-14s %-40s %s" % (p.device, p.description[:40], note))
+    if not any(p.likely_arm for p in ports):
+        problem = driver_problem()
+        if problem is not None:
+            print("\n" + str(NoDriver(problem)))
 
 
 def flash_board(port, image=None):
@@ -1341,6 +1577,25 @@ def flash_board(port, image=None):
         raise ArmError("The firmware was written but is not answering. Unplug the USB cable, "
                        "plug it back in, and try again.")
     return version
+
+
+def cmd_driver(args):
+    if not _on_windows():
+        print("Only Windows needs this. Mac and Linux talk to the arm's USB chip as they are.")
+        return
+    arms = [p for p in list_ports() if p.likely_arm]
+    if arms:
+        print("The driver is fine: the arm is on %s (%s)." % (arms[0].device, arms[0].description))
+        return
+    problem = driver_problem()
+    if problem is None:
+        raise ArmError("Windows does not see the arm's USB chip at all. Check that the board is\n"
+                       "plugged in and that the USB cable carries data (not a charge-only one).")
+    if problem[0] not in DRIVER_PIDS:
+        raise NoDriver(problem)
+    print("Windows sees the arm's USB chip (\"%s\") without a driver." % problem[1])
+    install_driver()
+    print("The driver is installed. Next:  py arm.py start")
 
 
 def cmd_flash(args):
@@ -2091,6 +2346,26 @@ def _start_connect(args):
                     print("Firmware v%s is running." % flash_board(port))
                     continue
             return arm
+        except NoDriver as e:
+            if not e.fixable:
+                print("\n" + str(e) + "\n")
+                if _prompt("Enter = try again, x = quit: ") in NO_WORDS:
+                    return None
+                continue
+            print()
+            print("Windows can see the arm's USB chip (it shows as \"%s\") but has no driver for it yet."
+                  % (e.name or "USB2.0-Serial"))
+            print("The driver comes from the chip maker (wch-ic.com, under 1 MB). Windows will ask for")
+            print("permission to install it.")
+            if _prompt("Install the driver now?  Enter = yes, x = quit: ") in NO_WORDS:
+                return None
+            try:
+                install_driver()
+                print("The driver is installed.")
+            except ArmError as e2:
+                print("\n" + str(e2) + "\n")
+                if _prompt("Enter = try again, x = quit: ") in NO_WORDS:
+                    return None
         except ArmError as e:
             print("\n" + str(e) + "\n")
             if _prompt("Enter = try again, x = quit: ") in NO_WORDS:
@@ -2235,6 +2510,8 @@ def build_parser():
     add("start", cmd_start, "the easy way: finds the arm, sets it up, then shows a menu",
         needs_arm=False)
     add("ports", cmd_ports, "list the serial ports and say which one is the arm", needs_arm=False)
+    add("driver", cmd_driver, "Windows: install the USB driver for the arm's board if it is missing",
+        needs_arm=False)
     p = add("flash", cmd_flash, "put the control firmware on the arm's board", needs_arm=False)
     p.add_argument("--hex", help="a different firmware .hex file")
     add("check", cmd_check, "connect and report what is there, nothing moves")

@@ -15,6 +15,11 @@ That is all. START finds the arm, puts the control firmware on its board the fir
 (it asks before it does), and shows a menu. If the PC has no Python, START offers to
 install it. Nothing else needs installing: the serial library is in `_vendor`.
 
+If Windows has no driver for the board's USB chip (Device Manager shows **USB2.0-Serial**
+and no COM port, which happens on a metered or offline connection), START notices and
+offers to install it: it downloads the CH340 driver from the chip maker (wch-ic.com,
+signed by Microsoft) and Windows asks for permission once. Choose Yes.
+
 If Windows shows a blue "Windows protected your PC" box, choose More info > Run anyway.
 
 The first move switches the servos on and the arm **snaps to its start pose** (the first
@@ -58,6 +63,7 @@ START.bat runs `py arm.py start`. Everything in its menu is also a command:
 | `py arm.py where` | print the current pose |
 | `py arm.py relax` | servos off, arm goes limp |
 | `py arm.py flash` | put the firmware on the board without the menu |
+| `py arm.py driver` | Windows: install the USB driver for the board if it is missing |
 | `py arm.py --sim start` | try any command with no arm connected |
 
 Ctrl+C freezes the arm. When a command ends the arm holds its pose until `relax`.
@@ -95,7 +101,8 @@ If the test in the menu moves a different joint than the one it names, force the
 
 | What you see | Fix |
 |---|---|
-| "Could not find the arm's USB port" | Use a data cable. If Device Manager shows no new COM port, install the CH340/CH343 driver from the Driver folder of Adeept's download. |
+| "Could not find the arm's USB port" | Use a data cable, not a charge-only one, and check the board's switch is ON. |
+| Windows shows "USB2.0-Serial", "connect to the internet", or "has no driver for it" | The USB driver is missing. START offers to install it, or run `py arm.py driver`. By hand: download CH341SER.EXE from https://www.wch-ic.com/downloads/CH341SER_EXE.html, run it, click INSTALL. With no internet on that PC: unzip CH341SER.ZIP from the same site into a folder called `driver` next to `arm.py` and run `py arm.py driver`. |
 | "bootloader did not answer" | Upload switch to 0, try again, press the board's RESET button when it asks. Or open `firmware/arm_firmware/arm_firmware.ino` in the Arduino IDE, Board = Arduino Uno, and click Upload. |
 | "The arm's board restarted by itself", or it twitches | Power: charge the batteries, switch ON. |
 | "Could not open COM..." | Something else has the port: close the Arduino IDE Serial Monitor or another START window. |
