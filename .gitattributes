@@ -1,0 +1,2 @@
+# START.bat must keep its Windows line endings in every checkout and download
+*.bat -text
